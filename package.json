@@ -1,6 +1,6 @@
 {
   "name": "dsh-weixin-web",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "TypeScript DSH 微信 iLink 通道：网页扫码、原生会话与内嵌管理界面。",
   "type": "module",
   "main": "./dist/index.mjs",
