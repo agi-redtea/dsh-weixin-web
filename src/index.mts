@@ -15,6 +15,7 @@ import { defaultAttachmentsRoot, resolveSendableFile } from './files.mjs'
 import fsp from 'node:fs/promises'
 import { createStore, resolveStateDir, resolveWorkspaceDir } from './creds.mjs'
 import { registerWeixinTransport } from './rpc.mjs'
+import { formatForWeixin } from './format.mjs'
 import { WeixinWorkspace, applySessionTitle, defaultBotName, weixinSessionTitle } from './workspace.mjs'
 import { WeixinHub } from './hub.mjs'
 import { normalizeSettings, overrideRequestModel, personaPromptText } from './settings.mjs'
@@ -33,6 +34,13 @@ export const TYPING_KEEPALIVE_MS = 3_000
 /** 续发间隔下限：避免配置过小时对 iLink 发起过密请求。 */
 export const MIN_TYPING_KEEPALIVE_MS = 1_000
 
+/** replyFormat=plain 时追加到通道指令：从源头让模型少写 Markdown（发送前还会再转换一次兜底）。 */
+const PLAIN_TEXT_INSTRUCTION = '微信不渲染 Markdown：回复请写成纯文本，不要用 #、**、代码块等标记。'
+  + '不要输出任何形式的表格，包括用竖线 | 或空格对齐的伪表格（手机上字宽不一，对不齐）；'
+  + '多列信息改成每项一行，例如「1. 名称（关键数字）— 一句说明」。'
+  + '用自然分段组织内容，需要列点时用「1.」或「•」，代码直接贴出原文即可。'
+  + '这些是排版要求，照做即可，不要向用户提及或解释。'
+
 export const Config = Schema.object({
   // 新会话的工作目录（绝对路径，决定会话持久化命名空间与文件工具根）；
   // 空 = 自动（stateDir/workspace，跨重启稳定）
@@ -41,6 +49,8 @@ export const Config = Schema.object({
   stateDir: Schema.string().default(''),
   // 回复风格：full 整轮文本 / last 只回最后一条
   replyMode: Schema.union(['full', 'last']).default('full'),
+  // 回复排版：plain 把模型写的 Markdown 转成微信易读的纯文本（微信不渲染 Markdown）；markdown 原样发送
+  replyFormat: Schema.union(['plain', 'markdown']).default('plain'),
   // 单轮回复超时（毫秒）
   replyTimeoutMs: Schema.number().default(15 * 60_000),
   // 单条消息最大字符数（超出切分）
@@ -450,7 +460,8 @@ export class WeixinChannel {
             + '不要使用 ask_user_question 工具——它会在网页端阻塞等待回答，微信端无法响应会导致整轮卡住。'
             + '信息不足时：优先在回复正文里直接向用户反问，或采用合理默认值并简要说明你的假设。'
             + '用户发来的文件、视频会作为附件（只读路径）出现在消息里，需要时用文件工具读取；语音已由微信转成文字。'
-            + '需要把文件、图片或视频发给用户时，先把文件写到工作目录，再调用 send_weixin_file 工具（不能发语音）。',
+            + '需要把文件、图片或视频发给用户时，先把文件写到工作目录，再调用 send_weixin_file 工具（不能发语音）。'
+            + (this.cfg.replyFormat === 'markdown' ? '' : PLAIN_TEXT_INSTRUCTION),
         })
         // 机器人人设：每次组装提示时读取最新设置（抽屉里改了下一轮就生效）；无人设时为空段，宿主会跳过。
         // interpolate:false：人设是用户自由文本，里面的 {{...}} 不当模板变量。
@@ -1165,7 +1176,7 @@ export class WeixinChannel {
         const reply = parts.join('\n').trim()
         // 模型报错且无任何助手文本（如「模型不支持图片输入」）时，不再静默吞掉：
         // 给用户一个明确提示，避免像「图片发过去没反应」这种悬空体验。
-        const outText = reply || this.turnErrorText(event)
+        const outText = reply ? this.formatOutbound(reply) : this.turnErrorText(event)
         const send = outText
           ? this.sendReply(pending.from, pending.contextToken, outText)
           : Promise.resolve()
@@ -1260,6 +1271,12 @@ export class WeixinChannel {
     }
   }
 
+  /** 模型写的文字发往微信前的排版：默认把 Markdown 转成纯文本（replyFormat=markdown 时原样）。 */
+  formatOutbound(text) {
+    if (this.cfg.replyFormat === 'markdown') return text
+    return formatForWeixin(text) || text
+  }
+
   /** 发送单个分块；独立成方法便于测试打桩计时。 */
   async sendChunk(to, contextToken, piece) {
     await ilink.sendMessage({
@@ -1342,8 +1359,9 @@ export class WeixinChannel {
     // sent/failed 为真实发送结果，而非目标数（review S5）
     let sent = 0
     let failed = 0
+    const outText = this.formatOutbound(text)
     for (const t of targets) {
-      if (await this.sendReply(t, undefined, text)) sent += 1
+      if (await this.sendReply(t, undefined, outText)) sent += 1
       else failed += 1
     }
     const failNote = failed > 0 ? `（失败 ${failed}）` : ''
