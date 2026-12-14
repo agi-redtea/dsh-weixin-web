@@ -252,3 +252,35 @@ test('「正在输入」续期间隔：默认 3 秒，可配置为 1 秒，低�
   assert.equal(new WeixinChannel(ctx, { ...base, typingKeepaliveMs: 1_000 }, store).typingKeepaliveMs, 1_000)
   assert.equal(new WeixinChannel(ctx, { ...base, typingKeepaliveMs: 10 }, store).typingKeepaliveMs, 1_000, '绕过 schema 传入过小值时兜底为 1 秒')
 })
+
+test('准备会话期间通道被停（热重载）：不再把消息交给代理，也不再挂超时定时器', async () => {
+  const { ch, replies } = makeTypingChannel()
+  let release
+  const gate = new Promise((r) => { release = r })
+  let followed = false
+  ch.ensureAgentFor = async () => { await gate; return { id: 'session-typing', options: {}, followup() { followed = true } } }
+  const done = ch.handleInbound({ from: FROM, to: BOT, contextToken: 'c', text: '慢慢想', hasText: true })
+  await sleep(10)
+  await ch.dispose()
+  release()
+  await done
+  assert.equal(followed, false, '旧实例不应再把消息交给代理')
+  assert.equal(ch.pending.size, 0, '不应留下待回复记录和超时定时器')
+  assert.deepEqual(replies, [])
+})
+
+test('hub 卸载后 noteActivity 不再安排落盘，不会用旧快照覆盖新一轮的最近消息', async (t) => {
+  stubMonitor(t)
+  const dir = tmpDir()
+  writeBot(dir)
+  const store = createStore(dir)
+  const cfg = pluginConfig(dir)
+  const ctx = makeFiberCtx()
+  const hub = new WeixinHub(ctx, cfg, store, { createChannel: (s, o) => new WeixinChannel(ctx, cfg, s, o) })
+  hub.logSink = () => {}
+  await hub.dispose()
+  store.saveActivity({ [BOT]: { [FROM]: { lastMessageAt: 2, preview: 'new', direction: 'inbound' } } })
+  hub.noteActivity(BOT, FROM, { lastMessageAt: 1, preview: 'stale', direction: 'outbound' })
+  assert.equal(hub.activityTimer, null, '卸载后不应再安排延迟落盘')
+  assert.equal(store.loadActivity()[BOT][FROM].preview, 'new')
+})
