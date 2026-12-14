@@ -840,6 +840,7 @@ export class WeixinChannel {
       await this.sendReply(from, contextToken, `😵 会话准备失败：${err?.message ?? err}`)
       return
     }
+    if (this.stopped) return // 准备会话期间通道被停（热重载）
 
     // 图片：仅在模型确实支持视觉时注入 image 块。否则图片块会持久化进会话历史，
     // 导致后续每一轮都把图片重发给纯文本模型 → 每次都报错 → 整段会话「发什么都没反应」。
@@ -884,6 +885,10 @@ export class WeixinChannel {
       content,
       source: this.messageSource(from),
     })
+
+    // 下载媒体等也要时间：交给代理、挂超时定时器之前再确认一次通道仍在运行，
+    // 否则旧实例会在监听已摘掉后留下定时器，超时后去取消 DSH 里仍在跑的轮次
+    if (this.stopped) return
 
     await new Promise<void>((resolve) => {
       // pend 与 turn 是同一对象：turn/end、超时、followup 失败停「正在输入」时同时停掉续期

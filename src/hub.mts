@@ -206,6 +206,8 @@ export class WeixinHub {
 
   /** 记录最近消息并延迟落盘（重启后消息列表仍有预览与时间）。 */
   noteActivity(botId, userId, entry) {
+    // 已卸载的旧 hub：不再记录也不再落盘，避免旧快照覆盖新一轮 hub 写入的最近消息
+    if (this.disposed) return
     ;(this.activity[botId] ||= {})[userId] = entry
     if (this.activityTimer || typeof this.store.saveActivity !== 'function') return
     this.activityTimer = setTimeout(() => this.flushActivity(), 1000)
