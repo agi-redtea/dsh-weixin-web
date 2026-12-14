@@ -31,14 +31,17 @@ dsh plugin --profile web add github:agi-redtea/dsh-weixin-web#v0.3.1
 
 省略 `#vX.Y.Z` 会安装 `main` 上的最新提交。后续合并会直接改变已安装的插件，因此只适合本地试改，不适合部署。
 
-pnpm 10 或更高版本可能会阻止 Git 依赖执行构建脚本。出现 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED` 时，可以在 DSH 插件安装界面选择“允许这些脚本并重试”，或者在 Web profile 的 `pnpm-workspace.yaml` 中加入：
+pnpm 10 或更高版本可能会阻止 Git 依赖执行构建脚本。出现 `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED` 时，可以在 DSH 插件安装界面选择“允许这些脚本并重试”，或者把 pnpm 报错里给出的那一行键加到 Web profile 的 `pnpm-workspace.yaml` 中：
 
 ```yaml
 allowBuilds:
-  dsh-weixin-web: true
+  "dsh-weixin-web@https://codeload.github.com/agi-redtea/dsh-weixin-web/tar.gz/<提交哈希>": true
 ```
 
-然后重新执行安装命令。
+然后重新执行安装命令。注意以下两点：
+
+- pnpm 12 只认报错里打印的完整键（包名加上该版本对应提交的下载地址），只写 `dsh-weixin-web: true` 不生效。键里含有冒号，要像上面这样用引号括起来。
+- 这个键绑定到具体提交，所以每次升级到新版本都要换成新报错里给出的键。旧版本的键可以删掉。
 
 安装完成后启动或重启 DSH：
 
