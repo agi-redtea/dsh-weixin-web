@@ -102,6 +102,7 @@ dsh web --port 3080
 | `stateDir` | `$DSH_HOME/dsh-weixin-web` | 凭据和会话状态目录 |
 | `cwd` | `stateDir/workspace` | 微信会话工作目录 |
 | `replyMode` | `full` | `full` 回发整轮文本；`last` 只回最后一条 |
+| `replyFormat` | `plain` | `plain` 把模型写的 Markdown 转成微信易读的纯文本（标题变【】、列表变 •、表格逐行列出）；`markdown` 原样发送 |
 | `replyTimeoutMs` | `900000` | 单轮回复超时时间，单位为毫秒 |
 | `approvalPolicy` | `never` | 微信会话的工具审批策略 |
 | `maxChunk` | `1500` | 单条微信消息最大字符数 |
