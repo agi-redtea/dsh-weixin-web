@@ -51,7 +51,19 @@ export class WeixinHub {
     this.activityTimer = null
     for (const bot of this.bots) this.spawn(bot)
     if (!this.bots.length) this.pushLog('未绑定微信机器人，等待 DSH 原生扫码登录')
-    ctx.on?.('dispose', () => this.flushActivity())
+    // 生命周期由 apply() 里的 ctx.effect 管理：Cordis 不发 'dispose' 事件，卸载时调用 hub.dispose()
+  }
+
+  /** 插件卸载 / 热重载：立即落盘最近消息，停掉全部通道（长轮询、正在输入续期、事件监听）。 */
+  async dispose() {
+    // 幂等：热重载兜底与 effect 可能各调一次，第二次不能用旧快照覆盖新一轮写入的最近消息
+    if (this.disposed) return
+    this.disposed = true
+    this.flushActivity()
+    const results = await Promise.allSettled([...this.channels.values()].map((ch) => ch.dispose()))
+    for (const r of results) {
+      if (r.status === 'rejected') this.pushLog(`停止通道失败：${r.reason?.message ?? r.reason}`)
+    }
   }
 
   /* ------------------------------ 日志 ------------------------------ */

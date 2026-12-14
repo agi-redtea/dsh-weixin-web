@@ -195,7 +195,7 @@ test('解绑：停轮询、摘监听、删本地凭据与游标；会话映射�
   const ch = hub.channel('bot2@im.bot')
   await hub.deleteBot('bot2@im.bot')
   assert.equal(ch.stopped, true)
-  assert.equal(ctx.removed - removedBefore, 2, 'session/event 与 dispose 监听都已摘掉')
+  assert.equal(ctx.removed - removedBefore, 1, 'session/event 监听已摘掉（卸载清理改由 apply 的 ctx.effect 负责）')
   assert.equal(hub.channel('bot2@im.bot'), undefined)
   assert.deepEqual(readJson(path.join(dir, 'bots.json')).bots.map((b) => b.id), ['botlegacy9a7f@im.bot'])
   assert.equal(fs.existsSync(bufFile), false)

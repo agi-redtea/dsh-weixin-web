@@ -28,6 +28,11 @@ export const name = 'dsh-weixin-web'
 export const inject = ['webServer', 'agents', 'tools', 'attachments', 'connection']
 
 /** 可配置参数（默认值即 schema 默认，可在 cordis.yml 覆盖）。 */
+/** 「正在输入」默认续发间隔：微信端该状态几秒后自动熄灭，整轮思考期间按此间隔重发 status=1。 */
+export const TYPING_KEEPALIVE_MS = 3_000
+/** 续发间隔下限：避免配置过小时对 iLink 发起过密请求。 */
+export const MIN_TYPING_KEEPALIVE_MS = 1_000
+
 export const Config = Schema.object({
   // 新会话的工作目录（绝对路径，决定会话持久化命名空间与文件工具根）；
   // 空 = 自动（stateDir/workspace，跨重启稳定）
@@ -51,6 +56,8 @@ export const Config = Schema.object({
   cdnBaseUrl: Schema.string().default(''),
   // 单个媒体（图片/文件/视频）大小上限（字节），默认 20MB
   maxMediaBytes: Schema.number().default(20 * 1024 * 1024),
+  // 「正在输入」续发间隔（毫秒）：思考期间按此间隔重发，越短越不容易闪断，但请求越多；最小 1 秒
+  typingKeepaliveMs: Schema.number().min(MIN_TYPING_KEEPALIVE_MS).default(TYPING_KEEPALIVE_MS),
 })
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -136,6 +143,9 @@ export class WeixinChannel {
     this.buf = store.loadBuf()
     this.botAgent = 'DeepSeek Harness Weixin Channel'
     this.typingTickets = new Map()
+    this.typingKeepalives = new Set() // 进行中的「正在输入」续期句柄，stop() 时全部停掉
+    this.typingKeepaliveMs = Math.max(MIN_TYPING_KEEPALIVE_MS, Number(config.typingKeepaliveMs) || TYPING_KEEPALIVE_MS) // 测试可直接覆盖
+    this.sendTyping = ilink.sendTyping // 测试注入点
     this.turns = new Map() // sessionId -> current turn
     this.pending = new Map() // userMessage.id -> {from, contextToken, sessionId, resolve, timer}
     this.collectors = new Map() // sessionId -> { sessionId, turn, msgId, parts, pending }（每个会话独立收集，支持多用户并发）
@@ -162,10 +172,10 @@ export class WeixinChannel {
     for (const [k, v] of Object.entries(options.activity ?? {})) this.contactActivity.set(k, v)
     this.paused = false // 暂停收消息（凭据 enabled=false）
 
-    // 保存监听释放函数：解绑机器人时要摘掉本通道的监听（cordis ctx.on 返回 dispose）
+    // 保存监听释放函数：解绑机器人时要摘掉本通道的监听（cordis ctx.on 返回 dispose）。
+    // 插件卸载由 apply() 的 ctx.effect → hub.dispose() 负责停通道（Cordis 不发 'dispose' 事件）。
     this.disposers = [
       this.ctx.on('session/event', (session, event) => this.handleSessionEvent(session, event)),
-      this.ctx.on('dispose', () => this.stop()),
     ]
 
     if (this.creds?.bot_token && this.creds.enabled === false) {
@@ -321,6 +331,7 @@ export class WeixinChannel {
   }
 
   async stop() {
+    for (const keepalive of [...this.typingKeepalives]) keepalive.stop()
     if (this.stopped) return
     this.stopped = true
     this.monitorAbort.abort()
@@ -376,8 +387,16 @@ export class WeixinChannel {
     }
   }
 
-  /** 解绑时彻底释放：停轮询、通知下线、摘掉事件监听。 */
+  /** 解绑 / 插件卸载时彻底释放：停轮询、通知下线、结束进行中的轮次、摘掉事件监听。 */
   async dispose() {
+    // 进行中的轮次收不到 turn/end 了（监听已随 ctx 卸载）：清掉超时定时器并静默结束，
+    // 否则旧实例会在 replyTimeoutMs 后发「处理超时」并取消 DSH 里仍在跑的会话轮次
+    for (const pend of this.pending.values()) {
+      clearTimeout(pend.timer)
+      this.stopTypingOnce(pend)
+      pend.resolve?.()
+    }
+    this.pending.clear()
     await this.stop()
     for (const d of this.disposers ?? []) {
       try { if (typeof d === 'function') d() } catch { /* ignore */ }
@@ -755,7 +774,21 @@ export class WeixinChannel {
     return run
   }
 
+  /**
+   * 处理一条入站消息。turn 记录本轮「正在输入」状态，无论正常结束、提前返回还是抛错都会停掉续期。
+   */
   async handleInbound(msg) {
+    // 已停止的旧实例（热重载残留、已解绑）不再处理：它的 ctx 可能已失效，访问 agents 会抛错
+    if (this.stopped) return
+    const turn: any = { from: msg?.from, typingStopped: false, keepalive: null }
+    try {
+      await this.handleInboundTurn(msg, turn)
+    } finally {
+      if (turn.keepalive) this.stopTypingOnce(turn)
+    }
+  }
+
+  async handleInboundTurn(msg, turn) {
     const { from, to, contextToken } = msg
     if (!to?.endsWith('@im.bot')) return
 
@@ -795,17 +828,15 @@ export class WeixinChannel {
     this.pushLog(`收：${from.slice(0, 12)}… ${preview.slice(0, 60)}`)
     this.noteActivity(from, 'inbound', preview)
 
-    // 正在输入提示；发送失败视为 ticket 可能已失效，清缓存下次重建（review S12）
-    const ticket = await this.getTypingTicket(from, contextToken)
-    if (ticket) {
-      await ilink.sendTyping({ baseUrl: this.creds.baseurl, token: this.creds.bot_token, to: from, typingTicket: ticket, status: 1, botAgent: this.botAgent })
-        .catch(() => { this.typingTickets.delete(from) })
-    }
+    // 正在输入提示：整轮思考期间持续续期，直到回复发出或本轮结束
+    turn.keepalive = await this.startTyping(from, contextToken)
+    if (this.stopped) return // 等 ticket 期间通道被停（热重载）：不再访问已失效的 ctx
 
     let agent
     try {
       agent = await this.ensureAgentFor(from)
     } catch (err) {
+      this.stopTypingOnce(turn)
       await this.sendReply(from, contextToken, `😵 会话准备失败：${err?.message ?? err}`)
       return
     }
@@ -816,7 +847,7 @@ export class WeixinChannel {
     const vision = needVision ? await this.supportsVision(agent) : false
     if (images.length > 0 && !vision && !ownText && !files.length && !videos.length) {
       // 纯图片 + 模型不看图：不注入、不跑模型，直接友好提示，避免污染历史
-      this.stopTypingOnce({ from, typingStopped: false })
+      this.stopTypingOnce(turn)
       await this.sendReply(from, contextToken, '收到你的图片了，但当前模型是纯文本模型，不支持看图 🙏（可发文字描述，或在微信抽屉里给这个机器人换一个「可看图」的模型）')
       return
     }
@@ -855,7 +886,8 @@ export class WeixinChannel {
     })
 
     await new Promise<void>((resolve) => {
-      const pend: any = { from, contextToken, sessionId: agent.id, resolve, timer: null, typingStopped: false }
+      // pend 与 turn 是同一对象：turn/end、超时、followup 失败停「正在输入」时同时停掉续期
+      const pend: any = Object.assign(turn, { contextToken, sessionId: agent.id, resolve, timer: null })
       const timer = setTimeout(() => {
         this.pending.delete(userMessage.id)
         this.cancelStuckTurn(agent)
@@ -1001,16 +1033,48 @@ export class WeixinChannel {
     }
   }
 
+  /**
+   * 发「正在输入」（status=1），并每 typingKeepaliveMs 续发一次：微信端该状态几秒后会自动熄灭。
+   * 返回续期句柄（stop() 幂等）；拿不到 ticket 时返回 null。
+   * 发送失败视为 ticket 可能已失效：清缓存下次重建，并停止续期（review S12）。
+   */
+  async startTyping(userId, contextToken) {
+    const ticket = await this.getTypingTicket(userId, contextToken)
+    if (!ticket) return null
+    const keepalive: any = { stopped: false, timer: null }
+    keepalive.stop = () => {
+      if (keepalive.stopped) return
+      keepalive.stopped = true
+      if (keepalive.timer) clearInterval(keepalive.timer)
+      this.typingKeepalives.delete(keepalive)
+    }
+    const send = () => {
+      if (keepalive.stopped) return Promise.resolve()
+      if (!this.creds?.bot_token) { keepalive.stop(); return Promise.resolve() }
+      return Promise.resolve()
+        .then(() => this.sendTyping({ baseUrl: this.creds.baseurl, token: this.creds.bot_token, to: userId, typingTicket: ticket, status: 1, botAgent: this.botAgent }))
+        .catch(() => { this.typingTickets.delete(userId); keepalive.stop() })
+    }
+    this.typingKeepalives.add(keepalive)
+    await send()
+    if (keepalive.stopped || this.stopped) { keepalive.stop(); return keepalive }
+    keepalive.timer = setInterval(send, this.typingKeepaliveMs)
+    keepalive.timer.unref?.()
+    return keepalive
+  }
+
   /** 取消「正在输入」指示（status=2），失败静默（review S12）。 */
   stopTyping(userId) {
     const ticket = this.typingTickets.get(userId)
     if (!this.creds?.bot_token || !ticket) return
-    ilink.sendTyping({ baseUrl: this.creds.baseurl, token: this.creds.bot_token, to: userId, typingTicket: ticket, status: 2, botAgent: this.botAgent })
+    Promise.resolve()
+      .then(() => this.sendTyping({ baseUrl: this.creds.baseurl, token: this.creds.bot_token, to: userId, typingTicket: ticket, status: 2, botAgent: this.botAgent }))
       .catch(() => {})
   }
 
   /** 幂等取消：同一轮只停一次「正在输入」，超时/同步失败/turn-end 多路共用，避免重复 status=2。 */
   stopTypingOnce(pend) {
+    pend?.keepalive?.stop?.()
     if (!pend || pend.typingStopped) return
     pend.typingStopped = true
     this.stopTyping(pend.from)
@@ -1342,14 +1406,37 @@ export class WeixinChannel {
   }
 }
 
+/**
+ * 进程内按状态目录登记的在运行 hub。热重载时若上一轮的清理没跑到（旧 fiber 卸载异常等），
+ * 新一轮 apply 先停掉它，避免两套长轮询同时收同一机器人的消息（issue #3）。
+ * 挂在 globalThis 上：模块被重新加载时也能找到上一份实例。
+ */
+const LIVE_HUBS_KEY = Symbol.for('dsh-weixin-web/live-hubs')
+function liveHubs(): Map<string, any> {
+  return (globalThis[LIVE_HUBS_KEY] ??= new Map())
+}
+
 export function apply(ctx, config) {
   const stateDir = resolveStateDir(config.stateDir)
   const cwd = resolveWorkspaceDir(config.cwd, stateDir)
   const store = createStore(stateDir)
+  const hubs = liveHubs()
+  const stale = hubs.get(stateDir)
+  if (stale) {
+    hubs.delete(stateDir)
+    stale.pushLog('检测到上一轮未清理的微信通道，已停止（热重载）')
+    stale.dispose().catch((err) => stale.pushLog(`停止旧通道失败：${err?.message ?? err}`))
+  }
   // 多机器人：hub 负责迁移旧数据、为每个机器人建通道、扫码登录与抽屉视图
   const hub = new WeixinHub(ctx, { ...config, cwd }, store, {
     createChannel: (channelStore, options) => new WeixinChannel(ctx, { ...config, cwd }, channelStore, options),
   })
+  hubs.set(stateDir, hub)
+  // 卸载 / 热重载时停掉全部通道：Cordis 不发 'dispose' 事件，只有 effect 的 disposer 会在 fiber 卸载时执行
+  ctx.effect(() => () => {
+    if (hubs.get(stateDir) === hub) hubs.delete(stateDir)
+    return hub.dispose()
+  }, 'dsh-weixin-web: hub')
   ctx.effect(() => registerWeixinTransport(ctx, hub, (line) => hub.pushLog(line)), 'dsh-weixin-web: rpc')
   // 对外暴露主动推送能力：其它插件 inject ['weixin'] 后用 ctx.weixin.push / sendAll
   ctx.provide('weixin', {
