@@ -373,3 +373,25 @@ test('引用一张还在待处理里的图片：不再重复下载，只带上�
   const text = ch.followed[0].content.map((b) => b.text ?? '').join('\n')
   assert.equal(text.split(IMAGE_DIR).length - 1, 1, '只列出一个图片路径')
 })
+
+test('只引用一张待处理里的图片、没带文字：不当成「不支持的格式」，图片照样带上', async () => {
+  const { ch } = makeChannel()
+  const downloads = []
+  ch.downloadImageBytes = async (a) => { downloads.push(a.encryptQueryParam); return JPEG }
+  await ch.handleInbound(imageMsg('p1'))
+  const quoteOnly = { ...textMsg(''), hasText: false, quote: { text: '[图片]', media: { kind: 'image', encrypt_query_param: 'p1' } } }
+
+  // 还是看不了图：继续存着，回一句确认，不说「格式不支持」
+  await ch.handleInbound(quoteOnly)
+  assert.doesNotMatch(ch.sent.at(-1), /不支持/)
+  assert.match(ch.sent.at(-1), /收到 1 张图片/)
+  assert.equal(ch.pendingImages.get(FROM)?.items.length, 1, '仍在待处理')
+  assert.equal(ch.followed.length, 0)
+
+  // 换成看图模型后再引用：从已保存的文件交给模型看
+  ch.vision = true
+  await ch.handleInbound(quoteOnly)
+  assert.equal(ch.followed.length, 1)
+  assert.equal(ch.followed[0].content.filter((b) => b.type === 'image').length, 1)
+  assert.deepEqual(downloads, ['p1'], '始终只下载过一次')
+})

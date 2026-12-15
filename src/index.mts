@@ -842,7 +842,10 @@ export class WeixinChannel {
     const already = (ref) => Boolean(ref?.encrypt_query_param) && (
       pendingRefs.includes(ref.encrypt_query_param) ||
       [...images, ...files, ...videos].some((m) => m?.encrypt_query_param === ref.encrypt_query_param))
-    if (quote?.media && !already(quote.media)) {
+    // 引用的正是还在待处理里的那张图：不再下载，它会随待处理图片一起带上；但本条仍算「有媒体」
+    const quotedPending = Boolean(quote?.media?.encrypt_query_param && pendingRefs.includes(quote.media.encrypt_query_param))
+    if (quotedPending) quotedMedia = quote.media
+    else if (quote?.media && !already(quote.media)) {
       quotedMedia = quote.media
       if (quote.media.kind === 'image') images.push(quote.media)
       else if (quote.media.kind === 'file') files.push(quote.media)
@@ -859,7 +862,7 @@ export class WeixinChannel {
     const ownText = [msg.text, msg.voiceText].map((t) => String(t ?? '').trim()).filter(Boolean).join('\n')
     const quoteLine = quote?.text ? `> 引用：${quote.text.replace(/\s+/g, ' ').slice(0, 300)}` : ''
     const bodyText = ownText && quoteLine ? `${quoteLine}\n\n${ownText}` : ownText
-    const hasMedia = images.length > 0 || files.length > 0 || videos.length > 0
+    const hasMedia = images.length > 0 || files.length > 0 || videos.length > 0 || quotedPending
     const label = this.inboundLabel({ images, files, videos, voices, quotedMedia })
 
     if (!ownText && !hasMedia) {
@@ -899,11 +902,12 @@ export class WeixinChannel {
     const kept = [...earlier, ...saved.filter((item) => item.path)]
     const wantVision = !fileMode && (kept.length > 0 || videos.some((v) => v.thumb))
     const vision = wantVision ? await this.supportsVision(agent) : false
-    if (images.length > 0 && !vision && !ownText && !files.length && !videos.length) {
-      // 只发图片、本轮不交给模型看：图片已落地，先存着等用户说要做什么，不跑模型
+    if ((images.length > 0 || quotedPending) && !vision && !ownText && !files.length && !videos.length) {
+      // 只发图片（或只引用待处理里的图片）、本轮不交给模型看：图片已落地，先存着等用户说要做什么，不跑模型
       this.stopTypingOnce(turn)
       if (kept.length) this.pendingImages.set(from, { items: kept, at: Date.now() })
-      await this.sendReply(from, contextToken, imagesKeptReply(saved.filter((item) => item.path).length, { fileMode }))
+      const keptNow = saved.filter((item) => item.path).length + (quotedPending ? 1 : 0)
+      await this.sendReply(from, contextToken, imagesKeptReply(keptNow, { fileMode }))
       return
     }
 
