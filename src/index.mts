@@ -16,6 +16,8 @@ import fsp from 'node:fs/promises'
 import { createStore, resolveStateDir, resolveWorkspaceDir } from './creds.mjs'
 import { registerWeixinTransport } from './rpc.mjs'
 import { formatForWeixin } from './format.mjs'
+import { PENDING_IMAGE_TTL_MS, filePathsNote, imagePathsNote, imagesKeptReply, isImageFileName, saveInboundFile, saveInboundImage } from './inbound-media.mjs'
+import { InboundBatcher, isMediaOnly } from './inbound-batch.mjs'
 import { WeixinWorkspace, applySessionTitle, defaultBotName, weixinSessionTitle } from './workspace.mjs'
 import { WeixinHub } from './hub.mjs'
 import { normalizeSettings, overrideRequestModel, personaPromptText } from './settings.mjs'
@@ -31,6 +33,8 @@ export const inject = ['webServer', 'agents', 'tools', 'attachments', 'connectio
 /** 可配置参数（默认值即 schema 默认，可在 cordis.yml 覆盖）。 */
 /** 「正在输入」默认续发间隔：微信端该状态几秒后自动熄灭，整轮思考期间按此间隔重发 status=1。 */
 export const TYPING_KEEPALIVE_MS = 3_000
+/** 连发合并窗口默认值：多选发图时各张图片的到达间隔远小于它。 */
+export const DEFAULT_INBOUND_MERGE_MS = 3_000
 /** 续发间隔下限：避免配置过小时对 iLink 发起过密请求。 */
 export const MIN_TYPING_KEEPALIVE_MS = 1_000
 
@@ -68,6 +72,11 @@ export const Config = Schema.object({
   maxMediaBytes: Schema.number().default(20 * 1024 * 1024),
   // 「正在输入」续发间隔（毫秒）：思考期间按此间隔重发，越短越不容易闪断，但请求越多；最小 1 秒
   typingKeepaliveMs: Schema.number().min(MIN_TYPING_KEEPALIVE_MS).default(TYPING_KEEPALIVE_MS),
+  // 收到的图片怎么交给模型（图片一律先存到工作区 weixin-images/ 下）：
+  // auto 模型能看图就交给模型看、看不了就只给保存路径；file 一律只给保存路径
+  imageMode: Schema.union(['auto', 'file']).default('auto'),
+  // 连发合并窗口（毫秒）：多选发图等连续的纯媒体消息在窗口内合成一轮处理；0 = 不合并
+  inboundMergeMs: Schema.number().min(0).default(DEFAULT_INBOUND_MERGE_MS),
 })
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -154,6 +163,11 @@ export class WeixinChannel {
     this.botAgent = 'DeepSeek Harness Weixin Channel'
     this.typingTickets = new Map()
     this.typingKeepalives = new Set() // 进行中的「正在输入」续期句柄，stop() 时全部停掉
+    this.pendingImages = new Map() // 微信用户 -> { items: [{ path }], at }：看不了图时先存着、等用户下一条文字一起处理
+    this.inboundBatcher = new InboundBatcher({
+      windowMs: config.inboundMergeMs ?? DEFAULT_INBOUND_MERGE_MS,
+      onFlush: (msg) => this.enqueueInbound(msg),
+    })
     this.typingKeepaliveMs = Math.max(MIN_TYPING_KEEPALIVE_MS, Number(config.typingKeepaliveMs) || TYPING_KEEPALIVE_MS) // 测试可直接覆盖
     this.sendTyping = ilink.sendTyping // 测试注入点
     this.turns = new Map() // sessionId -> current turn
@@ -314,7 +328,7 @@ export class WeixinChannel {
         }
         for (const msg of ilink.normalizeInboundMessages(resp)) {
           if (this.stopped || aborter.signal.aborted) break
-          this.enqueueInbound(msg) // 不等待整轮对话：长轮询继续收消息，其它用户不被阻塞
+          this.receiveInbound(msg) // 不等待整轮对话：长轮询继续收消息，其它用户不被阻塞
         }
       } catch (err) {
         if (this.stopped || aborter.signal.aborted) break
@@ -342,6 +356,8 @@ export class WeixinChannel {
 
   async stop() {
     for (const keepalive of [...this.typingKeepalives]) keepalive.stop()
+    const dropped = this.inboundBatcher.clear()
+    if (dropped) this.pushLog(`通道停止，丢弃合并窗口里的 ${dropped} 条消息`)
     if (this.stopped) return
     this.stopped = true
     this.monitorAbort.abort()
@@ -767,6 +783,16 @@ export class WeixinChannel {
 
   /* ------------------------------ 入站处理 ------------------------------ */
 
+  /** 长轮询收到的消息先过连发合并（多选发图合成一轮），再进按用户排队。 */
+  receiveInbound(msg) {
+    if (msg?.from && msg?.contextToken) this.contextTokens.set(msg.from, msg.contextToken)
+    // 纯媒体要在合并窗口里等一会儿才处理：先记一行，出问题时能确认消息确实到了
+    if (this.inboundBatcher.windowMs > 0 && isMediaOnly(msg)) {
+      this.pushLog(`收到：${String(msg.from).slice(0, 12)}… ${this.inboundLabel(msg)}（等待合并 ${this.inboundBatcher.windowMs}ms）`)
+    }
+    this.inboundBatcher.push(msg)
+  }
+
   /**
    * 入站消息排队：同一微信用户串行处理（保证回复顺序、同一会话一次一轮），不同用户互不阻塞。
    * 长轮询循环不再 await 整轮对话（以前一轮最长 replyTimeoutMs=15 分钟，期间所有人的消息都收不到）。
@@ -817,6 +843,12 @@ export class WeixinChannel {
       else if (quote.media.kind === 'video') videos.push(quote.media)
     }
 
+    // 以文件形式发来的图片（如 .webp 截图）按图片处理：落在 weixin-images，能看图就交给模型看
+    for (const file of files.filter((f) => isImageFileName(f.name))) {
+      images.push(file)
+      files.splice(files.indexOf(file), 1)
+    }
+
     // 正文：文本 + 语音转写（腾讯服务端已 ASR，无需本地识别）
     const ownText = [msg.text, msg.voiceText].map((t) => String(t ?? '').trim()).filter(Boolean).join('\n')
     const quoteLine = quote?.text ? `> 引用：${quote.text.replace(/\s+/g, ' ').slice(0, 300)}` : ''
@@ -853,33 +885,37 @@ export class WeixinChannel {
     }
     if (this.stopped) return // 准备会话期间通道被停（热重载）
 
-    // 图片：仅在模型确实支持视觉时注入 image 块。否则图片块会持久化进会话历史，
-    // 导致后续每一轮都把图片重发给纯文本模型 → 每次都报错 → 整段会话「发什么都没反应」。
-    const needVision = images.length > 0 || videos.some((v) => v.thumb)
-    const vision = needVision ? await this.supportsVision(agent) : false
+    // 图片：一律先存到工作区的固定路径（换模型、过几轮后仍能按路径找到）。只有 imageMode=auto 且模型
+    // 确实支持视觉时才注入 image 块：否则图片块会持久化进会话历史，后续每轮都报错、整段会话「发什么都没反应」。
+    const fileMode = this.cfg.imageMode === 'file'
+    const earlier = this.takePendingImages(from)
+    const saved = await this.saveImages(from, images)
+    const kept = [...earlier, ...saved.filter((item) => item.path)]
+    const wantVision = !fileMode && (kept.length > 0 || videos.some((v) => v.thumb))
+    const vision = wantVision ? await this.supportsVision(agent) : false
     if (images.length > 0 && !vision && !ownText && !files.length && !videos.length) {
-      // 纯图片 + 模型不看图：不注入、不跑模型，直接友好提示，避免污染历史
+      // 只发图片、本轮不交给模型看：图片已落地，先存着等用户说要做什么，不跑模型
       this.stopTypingOnce(turn)
-      await this.sendReply(from, contextToken, '收到你的图片了，但当前模型是纯文本模型，不支持看图 🙏（可发文字描述，或在微信抽屉里给这个机器人换一个「可看图」的模型）')
+      if (kept.length) this.pendingImages.set(from, { items: kept, at: Date.now() })
+      await this.sendReply(from, contextToken, imagesKeptReply(saved.filter((item) => item.path).length, { fileMode }))
       return
     }
 
     const media: any[] = []
     const notes: string[] = []
     const stamp = Date.now()
-    for (const [i, image] of images.entries()) {
-      if (vision) {
-        if (this.ctx.attachments) media.push(await this.resolveImageBlock(image))
-      } else {
-        // 有文字 + 模型不看图：图片按文件附件交给模型（只给路径，不进视觉通道）
-        const block = await this.resolveFileBlock(image, `weixin-image-${stamp}${images.length > 1 ? `-${i + 1}` : ''}`, '图片')
-        if (block.type === 'file') notes.push(`图片已作为文件附件保存（当前模型不看图）：${block.attachment?.name ?? ''}`)
-        media.push(block)
-      }
-    }
-    for (const file of files) media.push(await this.resolveFileBlock(file, file.name || 'weixin-file', '文件'))
-    for (const [i, video] of videos.entries()) {
-      media.push(await this.resolveFileBlock(video, `weixin-video-${stamp}${videos.length > 1 ? `-${i + 1}` : ''}.mp4`, '视频'))
+    if (kept.length) notes.push(imagePathsNote(kept, { vision, earlier: earlier.length, fileMode }))
+    if (vision) for (const item of kept) media.push(await this.imageBlockFromFile(item))
+    for (const item of saved) if (item.error) media.push({ type: 'text', text: item.error })
+    // 文件、视频：同样存到工作区的固定路径，模型拿到路径后用文件工具读取
+    const stored = await this.saveFiles(from, [
+      ...files.map((file) => ({ ref: file, name: file.name || 'weixin-file', kind: '文件' })),
+      ...videos.map((video, i) => ({ ref: video, name: `weixin-video-${stamp}${videos.length > 1 ? `-${i + 1}` : ''}.mp4`, kind: '视频' })),
+    ])
+    const storedOk = stored.filter((item) => item.path)
+    if (storedOk.length) notes.push(filePathsNote(storedOk))
+    for (const item of stored) if (item.error) media.push({ type: 'text', text: item.error })
+    for (const video of videos) {
       if (vision && video.thumb && this.ctx.attachments) {
         const thumb = await this.resolveImageBlock(video.thumb)
         if (thumb.type === 'image') media.push(thumb) // 封面失败就算了，不额外报错
@@ -995,6 +1031,56 @@ export class WeixinChannel {
     return parts.join(' ')
   }
 
+  /** 取出该用户还在有效期内、等待处理的图片（取出即清空）。 */
+  takePendingImages(userId) {
+    const entry = this.pendingImages.get(userId)
+    this.pendingImages.delete(userId)
+    if (!entry || Date.now() - entry.at > PENDING_IMAGE_TTL_MS) return []
+    return entry.items
+  }
+
+  /**
+   * 下载解密每张图片并存到工作区的固定路径。返回与 images 一一对应的 [{ path } | { error }]；
+   * error 是给模型看的占位文本（过大 / 失败），不中断整轮。
+   */
+  async saveImages(userId, images) {
+    const out: any[] = []
+    const now = new Date()
+    for (const [i, image] of images.entries()) {
+      try {
+        const bytes = await this.fetchMedia(image)
+        out.push({ path: await saveInboundImage({ root: this.cfg.cwd, peerId: userId, bytes, now, seq: i + 1 }) })
+      } catch (err) {
+        if (err instanceof ilink.MediaTooLargeError) {
+          this.pushLog(`图片超限 ${err.bytes ?? '?'}B > ${err.maxBytes}B，未接收`)
+          out.push({ error: '[图片过大，未接收]' })
+        } else {
+          this.pushLog(`图片下载/解密/保存失败：${err?.message ?? err}`)
+          out.push({ error: '[图片处理失败]' })
+        }
+      }
+    }
+    return out
+  }
+
+  /** 把已落地的图片交给看图模型：读出文件存成 Harness 图片附件，返回 image 块；超限/失败降级为文本块。 */
+  async imageBlockFromFile(item) {
+    if (!this.ctx.attachments?.saveImage) return { type: 'text', text: '[图片无法交给模型：DSH 附件服务不可用]' }
+    try {
+      const bytes = await fsp.readFile(item.path)
+      const maxBytes = this.ctx.attachments.imageLimits?.maxImageBytes ?? 0
+      if (maxBytes > 0 && bytes.length > maxBytes) {
+        this.pushLog(`图片 ${bytes.length}B 超过看图上限 ${maxBytes}B，只给路径`)
+        return { type: 'text', text: '[图片过大，未交给模型看图]' }
+      }
+      const attachment = await this.ctx.attachments.saveImage({ data: bytes, mediaType: ilink.sniffImageMime(bytes) })
+      return { type: 'image', attachment }
+    } catch (err) {
+      this.pushLog(`图片交给模型失败：${err?.message ?? err}`)
+      return { type: 'text', text: '[图片处理失败]' }
+    }
+  }
+
   /** 把微信图片下载解密后存成 Harness 图片附件，返回 image 内容块；失败/超限降级为文本块。 */
   async resolveImageBlock(image) {
     const limits = this.ctx.attachments?.imageLimits
@@ -1017,36 +1103,35 @@ export class WeixinChannel {
   }
 
   /**
-   * 把微信文件/视频（或不看图模型下的图片）下载解密后存成 Harness 文件附件，返回 file 内容块
-   * （宿主会把它投影成带只读路径的文本，模型可用文件工具读取）。超限/失败降级为文本块。
+   * 下载解密文件/视频并存到工作区的固定路径（保留文件名）。返回与 entries 一一对应的
+   * [{ path } | { error }]；超限不下载，失败不中断整轮，error 是给模型看的占位文本。
+   * @param entries [{ ref, name, kind }]，kind 为「文件」或「视频」
    */
-  async resolveFileBlock(ref, name, kindLabel = '文件') {
+  async saveFiles(userId, entries) {
     const max = this.maxMediaBytes()
     const mb = Math.round(max / 1024 / 1024)
-    const shown = name ? `「${name}」` : ''
-    if (ref.size && ref.size > max + 16) {
-      this.pushLog(`${kindLabel}${shown}超过 ${mb}MB（${ref.size}B），未下载`)
-      return { type: 'text', text: `[${kindLabel}${shown}超过 ${mb}MB，未接收]` }
-    }
-    if (!this.ctx.attachments?.saveFile) {
-      return { type: 'text', text: `[${kindLabel}${shown}无法保存：DSH 附件服务不可用]` }
-    }
-    try {
-      const bytes = await this.fetchMedia(ref, max)
-      // 图片按实际格式补扩展名（微信图片多为 JPEG，也可能是 PNG/GIF/WEBP）
-      const finalName = kindLabel === '图片' && !/\.[a-z0-9]{2,5}$/i.test(name)
-        ? `${name}.${ilink.sniffImageMime(bytes).split('/')[1].replace('jpeg', 'jpg')}`
-        : name
-      const attachment = await this.ctx.attachments.saveFile({ data: bytes, name: finalName })
-      return { type: 'file', attachment }
-    } catch (err) {
-      if (err instanceof ilink.MediaTooLargeError) {
-        this.pushLog(`${kindLabel}${shown}超过 ${mb}MB，已放弃`)
-        return { type: 'text', text: `[${kindLabel}${shown}超过 ${mb}MB，未接收]` }
+    const out: any[] = []
+    for (const { ref, name, kind } of entries) {
+      const shown = `「${name}」`
+      if (ref.size && ref.size > max + 16) {
+        this.pushLog(`${kind}${shown}超过 ${mb}MB（${ref.size}B），未下载`)
+        out.push({ error: `[${kind}${shown}超过 ${mb}MB，未接收]` })
+        continue
       }
-      this.pushLog(`${kindLabel}${shown}下载/解密/入库失败：${err?.message ?? err}`)
-      return { type: 'text', text: `[${kindLabel}${shown}接收失败]` }
+      try {
+        const bytes = await this.fetchMedia(ref, max)
+        out.push({ path: await saveInboundFile({ root: this.cfg.cwd, peerId: userId, bytes, name }) })
+      } catch (err) {
+        if (err instanceof ilink.MediaTooLargeError) {
+          this.pushLog(`${kind}${shown}超过 ${mb}MB，已放弃`)
+          out.push({ error: `[${kind}${shown}超过 ${mb}MB，未接收]` })
+        } else {
+          this.pushLog(`${kind}${shown}下载/解密/保存失败：${err?.message ?? err}`)
+          out.push({ error: `[${kind}${shown}接收失败]` })
+        }
+      }
     }
+    return out
   }
 
   /**
