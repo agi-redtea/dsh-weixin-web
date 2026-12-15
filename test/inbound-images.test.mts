@@ -360,3 +360,16 @@ test('交给代理失败时，暂存的图片放回待处理，用户重发文�
   assert.match(ch.sent.at(-1), /处理失败/)
   assert.equal(ch.pendingImages.get(FROM)?.items.length, 1, '图片放回待处理')
 })
+
+test('引用一张还在待处理里的图片：不再重复下载，只带上已保存的那份', async () => {
+  const { ch, cwd } = makeChannel()
+  const downloads = []
+  ch.downloadImageBytes = async (a) => { downloads.push(a.encryptQueryParam); return JPEG }
+  await ch.handleInbound(imageMsg('p1'))
+  const quoteReply = { ...textMsg('这张是什么'), quote: { text: '[图片]', media: { kind: 'image', encrypt_query_param: 'p1' } } }
+  await ch.handleInbound(quoteReply)
+  assert.deepEqual(downloads, ['p1'], '待处理里已有的图片不再下载')
+  assert.equal(savedFiles(cwd).length, 1, '不重复落地')
+  const text = ch.followed[0].content.map((b) => b.text ?? '').join('\n')
+  assert.equal(text.split(IMAGE_DIR).length - 1, 1, '只列出一个图片路径')
+})

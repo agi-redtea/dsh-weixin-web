@@ -163,7 +163,7 @@ export class WeixinChannel {
     this.botAgent = 'DeepSeek Harness Weixin Channel'
     this.typingTickets = new Map()
     this.typingKeepalives = new Set() // 进行中的「正在输入」续期句柄，stop() 时全部停掉
-    this.pendingImages = new Map() // 微信用户 -> { items: [{ path }], at }：看不了图时先存着、等用户下一条文字一起处理
+    this.pendingImages = new Map() // 微信用户 -> { items: [{ path, ref }], at }：看不了图时先存着、等用户下一条文字一起处理
     this.inboundBatcher = new InboundBatcher({
       windowMs: config.inboundMergeMs ?? DEFAULT_INBOUND_MERGE_MS,
       onFlush: (msg) => this.enqueueInbound(msg),
@@ -837,7 +837,11 @@ export class WeixinChannel {
     // 引用了图片/文件/视频：把被引用的媒体一并交给模型（与官方插件一致）。微信的引用回复本身只有文字，
     // 但合并窗口可能把前面的图片和这条引用回复合成一条，所以不能以「本条没带媒体」为前提；按下载参数去重。
     let quotedMedia = null
-    const already = (ref) => [...images, ...files, ...videos].some((m) => m?.encrypt_query_param && m.encrypt_query_param === ref.encrypt_query_param)
+    // 还在待处理里的图片已经落地（只存了路径和下载参数），引用它时也不能再下载一份
+    const pendingRefs = this.peekPendingImages(from).map((item) => item.ref).filter(Boolean)
+    const already = (ref) => Boolean(ref?.encrypt_query_param) && (
+      pendingRefs.includes(ref.encrypt_query_param) ||
+      [...images, ...files, ...videos].some((m) => m?.encrypt_query_param === ref.encrypt_query_param))
     if (quote?.media && !already(quote.media)) {
       quotedMedia = quote.media
       if (quote.media.kind === 'image') images.push(quote.media)
@@ -1035,6 +1039,13 @@ export class WeixinChannel {
     return parts.join(' ')
   }
 
+  /** 查看该用户还在有效期内、等待处理的图片（不取出）。 */
+  peekPendingImages(userId) {
+    const entry = this.pendingImages.get(userId)
+    if (!entry || Date.now() - entry.at > PENDING_IMAGE_TTL_MS) return []
+    return entry.items
+  }
+
   /** 取出该用户还在有效期内、等待处理的图片（取出即清空）。 */
   takePendingImages(userId) {
     const entry = this.pendingImages.get(userId)
@@ -1053,7 +1064,8 @@ export class WeixinChannel {
     for (const [i, image] of images.entries()) {
       try {
         const bytes = await this.fetchMedia(image)
-        out.push({ path: await saveInboundImage({ root: this.cfg.cwd, peerId: userId, bytes, now, seq: i + 1 }) })
+        const saved = await saveInboundImage({ root: this.cfg.cwd, peerId: userId, bytes, now, seq: i + 1 })
+        out.push({ path: saved, ref: image?.encrypt_query_param })
       } catch (err) {
         if (err instanceof ilink.MediaTooLargeError) {
           this.pushLog(`图片超限 ${err.bytes ?? '?'}B > ${err.maxBytes}B，未接收`)
