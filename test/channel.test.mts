@@ -11,6 +11,9 @@ import assert from 'node:assert/strict'
 import { createCipheriv } from 'node:crypto'
 import { WeixinChannel, chunkText, registerPushTool } from '../src/index.mjs'
 import { resolveWorkspaceDir } from '../src/creds.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { normalizeInboundMessages, sniffImageMime, parseAesKey, downloadImageBytes } from '../src/ilink.mjs'
 
 function makeStore() {
@@ -30,7 +33,7 @@ function makeCtx() {
 
 function makeChannel(config = {}) {
   const cfg = {
-    cwd: '/tmp',
+    cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'wx-ch-')),
     stateDir: '',
     replyMode: 'full',
     replyTimeoutMs: 60_000,
@@ -326,7 +329,7 @@ test('handleInbound：图片下载解密后注入 image 块（纯图无文字）
   assert.equal(ch.lastSave.mediaType, 'image/jpeg') // 嗅探出 JPEG
 })
 
-test('handleInbound：图片下载失败降级为提示文本，不崩溃', async () => {
+test('handleInbound：纯图片全部下载失败 → 请用户重发，不崩溃也不白跑模型', async () => {
   const ch = makeChannel()
   ch.getTypingTicket = async () => ''
   ch.supportsVision = async () => true
@@ -337,24 +340,41 @@ test('handleInbound：图片下载失败降级为提示文本，不崩溃', asyn
 
   await ch.handleInbound({ from: FROM, to: 'bot@im.bot', contextToken: 'tok', text: '', voiceText: '', image: { encrypt_query_param: 'x' } })
 
+  assert.equal(got, null)
+  assert.equal(ch.sent.length, 1)
+  assert.match(ch.sent[0].text, /接收失败/)
+})
+
+test('handleInbound：图片带文字但下载失败 → 模型收到文字和失败占位', async () => {
+  const ch = makeChannel()
+  ch.getTypingTicket = async () => ''
+  ch.supportsVision = async () => true
+  ch.downloadImageBytes = async () => { throw new Error('cdn down') }
+  let got = null
+  ch.ensureAgentFor = async () => ({ id: 'session-fail', followup(u) { got = u; throw new Error('capture') } })
+
+  await ch.handleInbound({ from: FROM, to: 'bot@im.bot', contextToken: 'tok', text: '看图', voiceText: '', image: { encrypt_query_param: 'x' } })
+
   assert.ok(got)
-  assert.equal(got.content[1].type, 'text')
+  assert.equal(got.content[0].text, '看图')
   assert.equal(got.content[1].text, '[图片处理失败]')
 })
 
-test('handleInbound：模型不看图（纯图片）→ 直接友好提示，不注入图片不跑模型', async () => {
+test('handleInbound：模型不看图（纯图片）→ 图片落地并回确认，不注入图片不跑模型', async () => {
   const ch = makeChannel()
   ch.getTypingTicket = async () => ''
   ch.supportsVision = async () => false
   let followupCalled = false
-  ch.downloadImageBytes = async () => { throw new Error('不应被调用') }
+  ch.downloadImageBytes = async () => Buffer.from([0xff, 0xd8, 0xff, 0xdb])
   ch.ensureAgentFor = async () => ({ id: 'session-novision', options: {}, followup() { followupCalled = true } })
 
   await ch.handleInbound({ from: FROM, to: 'bot@im.bot', contextToken: 'tok', text: '', voiceText: '', image: { encrypt_query_param: 'x' } })
 
   assert.equal(followupCalled, false) // 关键：不进模型，图片块不落会话历史 → 不污染后续轮次
   assert.equal(ch.sent.length, 1)
-  assert.match(ch.sent[0].text, /不支持看图/)
+  assert.match(ch.sent[0].text, /收到 1 张图片/)
+  assert.equal(ch.pendingImages.get(FROM).items.length, 1, '等用户下一条文字一起处理')
+  assert.ok(fs.existsSync(ch.pendingImages.get(FROM).items[0].path), '图片已落地')
 })
 
 test('supportsVision：无 llm / 纯文本模型 / 视觉模型 / 缓存', async () => {

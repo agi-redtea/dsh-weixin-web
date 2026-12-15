@@ -3,6 +3,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCipheriv } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { WeixinChannel } from '../src/index.mjs'
 import { normalizeInboundMessages, downloadMediaBytes, cdnDownloadUrl, MediaTooLargeError, CDN_BASE_URL } from '../src/ilink.mjs'
 
@@ -12,7 +15,7 @@ const media = (p, key = '') => ({ encrypt_query_param: p, aes_key: key })
 function makeChannel(config = {}) {
   const store = { loadCredentials: () => null, loadSessionMap: () => ({}), loadBuf: () => '', saveBuf: () => {}, saveSessionMap: () => {}, saveCredentials: () => {} }
   const ch = new WeixinChannel({ on: () => {}, get: () => undefined, logger: console }, {
-    cwd: '/tmp', stateDir: '', replyMode: 'full', replyTimeoutMs: 60_000, maxChunk: 1500, sendIntervalMs: 0, ...config,
+    cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'wx-media-')), stateDir: '', replyMode: 'full', replyTimeoutMs: 60_000, maxChunk: 1500, sendIntervalMs: 0, ...config,
   }, store)
   ch.sent = []
   ch.sendReply = async (to, _ctx, text) => { ch.sent.push({ to, text }); return true }
@@ -123,40 +126,43 @@ test('handleInbound：多张图片 + 文字（看图模型）→ 文字 + 每张
   ]))
   const u = await got
   assert.deepEqual(u.content.map((b) => b.type), ['text', 'image', 'image'])
-  assert.equal(u.content[0].text, '比较这两张')
+  assert.ok(u.content[0].text.startsWith('比较这两张\n\n图片已保存到：'), '文字后附上两张图的保存路径')
+  assert.equal(u.content[0].text.match(/weixin-images/g).length, 2)
   assert.deepEqual(ch.downloads.map((d) => d.encryptQueryParam), ['p1', 'p2'])
 })
 
-test('handleInbound：图片 + 文字（不看图模型）→ 图片作为文件附件，不进视觉通道', async () => {
+test('handleInbound：图片 + 文字（不看图模型）→ 图片存到工作区固定路径，只给模型路径，不进视觉通道', async () => {
   const ch = makeChannel()
   ch.supportsVision = async () => false
   const got = ch.capture()
   await ch.handleInbound(inbound([{ type: 1, text_item: { text: '存一下' } }, { type: 2, image_item: { media: media('p1') } }]))
   const u = await got
-  assert.deepEqual(u.content.map((b) => b.type), ['text', 'file'])
-  assert.match(u.content[0].text, /当前模型不看图/)
+  assert.deepEqual(u.content.map((b) => b.type), ['text'])
+  assert.match(u.content[0].text, /看不了图/)
+  const saved = u.content[0].text.match(/- (\S+weixin-images\S+\.jpg)/)[1]
+  assert.ok(fs.existsSync(saved))
   assert.equal(ch.saved.images.length, 0)
-  assert.match(ch.saved.files[0].name, /^weixin-image-\d+\.jpg$/)
+  assert.equal(ch.saved.files.length, 0, '不再另存一份 DSH 文件附件')
   // PNG 按实际格式命名
   const ch2 = makeChannel()
   ch2.supportsVision = async () => false
   ch2.downloadImageBytes = async () => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   const got2 = ch2.capture()
   await ch2.handleInbound(inbound([{ type: 1, text_item: { text: '存' } }, { type: 2, image_item: { media: media('p1') } }]))
-  await got2
-  assert.match(ch2.saved.files[0].name, /^weixin-image-\d+\.png$/)
+  const u2 = await got2
+  assert.match(u2.content[0].text, /weixin-images\S+\.png/)
 })
 
-test('handleInbound：文件存为 DSH 附件（保留文件名），只发文件时给模型一句说明', async () => {
+test('handleInbound：文件存到工作区 weixin-files（保留文件名），只发文件时给模型一句说明和保存路径', async () => {
   const ch = makeChannel()
   const got = ch.capture()
   await ch.handleInbound(inbound([{ type: 4, file_item: { media: media('f1'), file_name: '报告.pdf', len: '20' } }]))
   const u = await got
-  assert.deepEqual(u.content.map((b) => b.type), ['text', 'file'])
+  assert.deepEqual(u.content.map((b) => b.type), ['text'])
   assert.match(u.content[0].text, /发来了\[文件\] 报告\.pdf/)
-  assert.equal(ch.saved.files[0].name, '报告.pdf')
-  assert.equal(String(ch.saved.files[0].data), 'bytes:f1')
-  assert.equal(u.content[1].attachment.name, '报告.pdf')
+  const saved = u.content[0].text.match(/- (\S+weixin-files\S+报告\.pdf)/)[1]
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'bytes:f1')
+  assert.equal(ch.saved.files.length, 0, '不再另存 DSH 附件')
 })
 
 test('handleInbound：超过 20MB 的文件不下载，告诉模型未接收', async () => {
@@ -188,15 +194,15 @@ test('handleInbound：视频存为文件；看图模型额外附上封面图', a
   const got = ch.capture()
   await ch.handleInbound(inbound([{ type: 5, video_item: { media: media('v1', 'kv'), thumb_media: media('t1', 'kt') } }]))
   const u = await got
-  assert.deepEqual(u.content.map((b) => b.type), ['text', 'file', 'image'])
-  assert.match(ch.saved.files[0].name, /^weixin-video-\d+\.mp4$/)
+  assert.deepEqual(u.content.map((b) => b.type), ['text', 'image'])
+  assert.match(u.content[0].text, /weixin-files\S+weixin-video-\d+\.mp4/)
   assert.deepEqual(ch.downloads.map((d) => d.encryptQueryParam), ['v1', 't1'])
 
   const ch2 = makeChannel()
   ch2.supportsVision = async () => false
   const got2 = ch2.capture()
   await ch2.handleInbound(inbound([{ type: 5, video_item: { media: media('v1'), thumb_media: media('t1') } }]))
-  assert.deepEqual((await got2).content.map((b) => b.type), ['text', 'file']) // 不看图就不下封面
+  assert.deepEqual((await got2).content.map((b) => b.type), ['text']) // 不看图就不下封面
   assert.deepEqual(ch2.downloads.map((d) => d.encryptQueryParam), ['v1'])
 })
 
@@ -231,7 +237,7 @@ test('handleInbound：引用了图片且本条没带媒体 → 下载被引用�
   await ch.handleInbound(inbound([{ type: 1, text_item: { text: '图里是啥' }, ref_msg: { message_item: { type: 2, image_item: { media: media('qi') } } } }]))
   const u = await got
   assert.deepEqual(u.content.map((b) => b.type), ['text', 'image'])
-  assert.equal(u.content[0].text, '> 引用：[图片]\n\n图里是啥')
+  assert.ok(u.content[0].text.startsWith('> 引用：[图片]\n\n图里是啥\n\n图片已保存到：'))
   assert.deepEqual(ch.downloads.map((d) => d.encryptQueryParam), ['qi'])
 })
 
