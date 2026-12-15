@@ -137,7 +137,17 @@ function makeChannel(config = {}, { vision = false } = {}) {
     saveFile: async (input) => ({ attachmentId: 'f', name: input.name }),
   }
   ch.followed = []
-  ch.ensureAgentFor = async () => ({ id: 'session-i', options: {}, followup(u) { ch.followed.push(u); throw new Error('capture') } })
+  // 模拟代理正常接下这一轮：记录消息后立即结算 pending，不等真实的 turn/end
+  ch.ensureAgentFor = async () => ({ id: 'session-i', options: {}, followup(u) {
+    ch.followed.push(u)
+    queueMicrotask(() => {
+      const pend = ch.pending.get(u.id)
+      if (!pend) return
+      clearTimeout(pend.timer)
+      ch.pending.delete(u.id)
+      pend.resolve()
+    })
+  } })
   return { ch, cwd }
 }
 
@@ -308,4 +318,45 @@ test('纯媒体进入合并等待时先记一行日志，便于确认消息已�
   ch.receiveInbound(imageMsg('p1', 'p2'))
   assert.ok(logs.some((l) => /收到.*\[图片×2\].*合并/.test(l)), logs.join('\n'))
   await ch.stop()
+})
+
+/* ------------------------------ Bugbot 评审跟进 ------------------------------ */
+
+test('合并窗口里的图片 + 紧跟的引用回复：被引用的图片也要下载交给模型', async () => {
+  const { ch } = makeChannel({}, { vision: true })
+  const downloads = []
+  ch.downloadImageBytes = async (a) => { downloads.push(a.encryptQueryParam); return JPEG }
+  const quoteReply = { ...textMsg('和这张比呢'), quote: { text: '[图片]', media: { kind: 'image', encrypt_query_param: 'qi' } } }
+  await ch.handleInbound(mergeInbound([imageMsg('p1'), quoteReply]))
+  assert.deepEqual(downloads.sort(), ['p1', 'qi'])
+  assert.equal(ch.followed[0].content.filter((b) => b.type === 'image').length, 2)
+})
+
+test('被引用的媒体和本条已有的媒体相同时不重复下载', async () => {
+  const { ch } = makeChannel({}, { vision: true })
+  const downloads = []
+  ch.downloadImageBytes = async (a) => { downloads.push(a.encryptQueryParam); return JPEG }
+  const msg = { ...imageMsg('p1'), text: '看看', hasText: true, quote: { text: '[图片]', media: { kind: 'image', encrypt_query_param: 'p1' } } }
+  await ch.handleInbound(msg)
+  assert.deepEqual(downloads, ['p1'])
+})
+
+test('safeFileName：按 UTF-8 字节截断长文件名，保留扩展名并给重名后缀留余量', async () => {
+  const long = `${'很长的中文文件名'.repeat(20)}.pdf`
+  const safe = safeFileName(long)
+  assert.ok(Buffer.byteLength(safe) <= 200, `${Buffer.byteLength(safe)} 字节`)
+  assert.ok(safe.endsWith('.pdf'))
+  const root = tmpDir()
+  const a = await saveInboundFile({ root, peerId: 'u@im.wechat', bytes: Buffer.from('1'), name: long })
+  const b = await saveInboundFile({ root, peerId: 'u@im.wechat', bytes: Buffer.from('2'), name: long })
+  assert.ok(fs.existsSync(a) && fs.existsSync(b), '长中文名和它的重名后缀都能保存')
+})
+
+test('交给代理失败时，暂存的图片放回待处理，用户重发文字时还能带上', async () => {
+  const { ch } = makeChannel()
+  await ch.handleInbound(imageMsg('p1'))
+  ch.ensureAgentFor = async () => ({ id: 'session-i', options: {}, followup() { throw new Error('agent gone') } })
+  await ch.handleInbound(textMsg('这张是什么'))
+  assert.match(ch.sent.at(-1), /处理失败/)
+  assert.equal(ch.pendingImages.get(FROM)?.items.length, 1, '图片放回待处理')
 })

@@ -834,9 +834,11 @@ export class WeixinChannel {
     const videos: any[] = Array.isArray(msg.videos) ? [...msg.videos] : []
     const voices: any[] = Array.isArray(msg.voices) ? msg.voices : []
     const quote = msg.quote ?? null
-    // 引用了图片/文件/视频且本条自身没带媒体：把被引用的媒体一并交给模型（与官方插件一致）
+    // 引用了图片/文件/视频：把被引用的媒体一并交给模型（与官方插件一致）。微信的引用回复本身只有文字，
+    // 但合并窗口可能把前面的图片和这条引用回复合成一条，所以不能以「本条没带媒体」为前提；按下载参数去重。
     let quotedMedia = null
-    if (quote?.media && !images.length && !files.length && !videos.length) {
+    const already = (ref) => [...images, ...files, ...videos].some((m) => m?.encrypt_query_param && m.encrypt_query_param === ref.encrypt_query_param)
+    if (quote?.media && !already(quote.media)) {
       quotedMedia = quote.media
       if (quote.media.kind === 'image') images.push(quote.media)
       else if (quote.media.kind === 'file') files.push(quote.media)
@@ -955,6 +957,8 @@ export class WeixinChannel {
         clearTimeout(timer)
         this.pending.delete(userMessage.id)
         this.pushLog(`followup 失败：${err?.message ?? err}`)
+        // 这一轮的图片没交出去：放回待处理，用户重发文字时还能带上
+        if (kept.length) this.pendingImages.set(from, { items: kept, at: Date.now() })
         this.stopTypingOnce(pend) // 同步失败也要取消「正在输入」，否则指示会一直挂着
         this.sendReply(from, contextToken, `😵 处理失败：${err?.message ?? err}`).finally(resolve)
       }
