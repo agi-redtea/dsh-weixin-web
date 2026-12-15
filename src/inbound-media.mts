@@ -12,7 +12,9 @@ import * as ilink from './ilink.mjs'
 export const IMAGE_DIR = 'weixin-images'
 export const FILE_DIR = 'weixin-files'
 const MAX_PEER_DIR = 48
-const MAX_FILE_NAME = 120
+/** 文件名字节上限：Linux 单个文件名最多 255 字节，留出重名后缀（-NN）和余量。 */
+const MAX_FILE_NAME_BYTES = 200
+const MAX_EXT_BYTES = 20
 /** 以「文件」形式发来、但其实是图片的扩展名（与 sniffImageMime 能识别的格式一致）。 */
 const IMAGE_FILE_EXT = /\.(jpe?g|png|gif|webp)$/i
 const MAX_NAME_ATTEMPTS = 100
@@ -31,7 +33,18 @@ export function safeFileName(name) {
   const base = String(name ?? '').split(/[\\/]/).pop() ?? ''
   const clean = base.replace(/[\u0000-\u001f\u007f]+/g, '_').trim()
   if (!clean || /^\.+$/.test(clean)) return 'file'
-  return clean.slice(-MAX_FILE_NAME)
+  if (Buffer.byteLength(clean) <= MAX_FILE_NAME_BYTES) return clean
+  // 按 UTF-8 字节截断主名（中文一字 3 字节），保留扩展名；逐个码点截，不切坏字符
+  const rawExt = path.extname(clean)
+  const ext = Buffer.byteLength(rawExt) <= MAX_EXT_BYTES ? rawExt : ''
+  const chars = Array.from(ext ? clean.slice(0, -ext.length) : clean)
+  const budget = MAX_FILE_NAME_BYTES - Buffer.byteLength(ext)
+  let stem = ''
+  for (const ch of chars) {
+    if (Buffer.byteLength(stem + ch) > budget) break
+    stem += ch
+  }
+  return `${stem || 'file'}${ext}`
 }
 
 /** 以文件形式发来的图片（如 .webp 截图）：按扩展名识别，交给图片流程处理。 */

@@ -163,7 +163,7 @@ export class WeixinChannel {
     this.botAgent = 'DeepSeek Harness Weixin Channel'
     this.typingTickets = new Map()
     this.typingKeepalives = new Set() // 进行中的「正在输入」续期句柄，stop() 时全部停掉
-    this.pendingImages = new Map() // 微信用户 -> { items: [{ path }], at }：看不了图时先存着、等用户下一条文字一起处理
+    this.pendingImages = new Map() // 微信用户 -> { items: [{ path, ref }], at }：看不了图时先存着、等用户下一条文字一起处理
     this.inboundBatcher = new InboundBatcher({
       windowMs: config.inboundMergeMs ?? DEFAULT_INBOUND_MERGE_MS,
       onFlush: (msg) => this.enqueueInbound(msg),
@@ -834,9 +834,18 @@ export class WeixinChannel {
     const videos: any[] = Array.isArray(msg.videos) ? [...msg.videos] : []
     const voices: any[] = Array.isArray(msg.voices) ? msg.voices : []
     const quote = msg.quote ?? null
-    // 引用了图片/文件/视频且本条自身没带媒体：把被引用的媒体一并交给模型（与官方插件一致）
+    // 引用了图片/文件/视频：把被引用的媒体一并交给模型（与官方插件一致）。微信的引用回复本身只有文字，
+    // 但合并窗口可能把前面的图片和这条引用回复合成一条，所以不能以「本条没带媒体」为前提；按下载参数去重。
     let quotedMedia = null
-    if (quote?.media && !images.length && !files.length && !videos.length) {
+    // 还在待处理里的图片已经落地（只存了路径和下载参数），引用它时也不能再下载一份
+    const pendingRefs = this.peekPendingImages(from).map((item) => item.ref).filter(Boolean)
+    const already = (ref) => Boolean(ref?.encrypt_query_param) && (
+      pendingRefs.includes(ref.encrypt_query_param) ||
+      [...images, ...files, ...videos].some((m) => m?.encrypt_query_param === ref.encrypt_query_param))
+    // 引用的正是还在待处理里的那张图：不再下载，它会随待处理图片一起带上；但本条仍算「有媒体」
+    const quotedPending = Boolean(quote?.media?.encrypt_query_param && pendingRefs.includes(quote.media.encrypt_query_param))
+    if (quotedPending) quotedMedia = quote.media
+    else if (quote?.media && !already(quote.media)) {
       quotedMedia = quote.media
       if (quote.media.kind === 'image') images.push(quote.media)
       else if (quote.media.kind === 'file') files.push(quote.media)
@@ -853,7 +862,7 @@ export class WeixinChannel {
     const ownText = [msg.text, msg.voiceText].map((t) => String(t ?? '').trim()).filter(Boolean).join('\n')
     const quoteLine = quote?.text ? `> 引用：${quote.text.replace(/\s+/g, ' ').slice(0, 300)}` : ''
     const bodyText = ownText && quoteLine ? `${quoteLine}\n\n${ownText}` : ownText
-    const hasMedia = images.length > 0 || files.length > 0 || videos.length > 0
+    const hasMedia = images.length > 0 || files.length > 0 || videos.length > 0 || quotedPending
     const label = this.inboundLabel({ images, files, videos, voices, quotedMedia })
 
     if (!ownText && !hasMedia) {
@@ -893,11 +902,12 @@ export class WeixinChannel {
     const kept = [...earlier, ...saved.filter((item) => item.path)]
     const wantVision = !fileMode && (kept.length > 0 || videos.some((v) => v.thumb))
     const vision = wantVision ? await this.supportsVision(agent) : false
-    if (images.length > 0 && !vision && !ownText && !files.length && !videos.length) {
-      // 只发图片、本轮不交给模型看：图片已落地，先存着等用户说要做什么，不跑模型
+    if ((images.length > 0 || quotedPending) && !vision && !ownText && !files.length && !videos.length) {
+      // 只发图片（或只引用待处理里的图片）、本轮不交给模型看：图片已落地，先存着等用户说要做什么，不跑模型
       this.stopTypingOnce(turn)
       if (kept.length) this.pendingImages.set(from, { items: kept, at: Date.now() })
-      await this.sendReply(from, contextToken, imagesKeptReply(saved.filter((item) => item.path).length, { fileMode }))
+      const keptNow = saved.filter((item) => item.path).length + (quotedPending ? 1 : 0)
+      await this.sendReply(from, contextToken, imagesKeptReply(keptNow, { fileMode }))
       return
     }
 
@@ -955,6 +965,8 @@ export class WeixinChannel {
         clearTimeout(timer)
         this.pending.delete(userMessage.id)
         this.pushLog(`followup 失败：${err?.message ?? err}`)
+        // 这一轮的图片没交出去：放回待处理，用户重发文字时还能带上
+        if (kept.length) this.pendingImages.set(from, { items: kept, at: Date.now() })
         this.stopTypingOnce(pend) // 同步失败也要取消「正在输入」，否则指示会一直挂着
         this.sendReply(from, contextToken, `😵 处理失败：${err?.message ?? err}`).finally(resolve)
       }
@@ -1031,6 +1043,13 @@ export class WeixinChannel {
     return parts.join(' ')
   }
 
+  /** 查看该用户还在有效期内、等待处理的图片（不取出）。 */
+  peekPendingImages(userId) {
+    const entry = this.pendingImages.get(userId)
+    if (!entry || Date.now() - entry.at > PENDING_IMAGE_TTL_MS) return []
+    return entry.items
+  }
+
   /** 取出该用户还在有效期内、等待处理的图片（取出即清空）。 */
   takePendingImages(userId) {
     const entry = this.pendingImages.get(userId)
@@ -1049,7 +1068,8 @@ export class WeixinChannel {
     for (const [i, image] of images.entries()) {
       try {
         const bytes = await this.fetchMedia(image)
-        out.push({ path: await saveInboundImage({ root: this.cfg.cwd, peerId: userId, bytes, now, seq: i + 1 }) })
+        const saved = await saveInboundImage({ root: this.cfg.cwd, peerId: userId, bytes, now, seq: i + 1 })
+        out.push({ path: saved, ref: image?.encrypt_query_param })
       } catch (err) {
         if (err instanceof ilink.MediaTooLargeError) {
           this.pushLog(`图片超限 ${err.bytes ?? '?'}B > ${err.maxBytes}B，未接收`)
